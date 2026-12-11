@@ -4,7 +4,7 @@ Low-latency, real-time microphone enhancement daemon and studio control panel fo
 
 Designed to turn noisy analog 3.5 mm microphones (AC mains hum, preamp hiss, room boxiness, low gain) into clean, broadcast-ready voice across Discord, OBS, browsers, and games with minimal CPU and RAM footprint.
 
-<img width="988" height="744" alt="изображение" src="https://github.com/user-attachments/assets/7c22b620-e991-40bd-ac8b-605c3bc0e0b6" />
+<img width="963" height="643" alt="изображение" src="https://github.com/user-attachments/assets/27dc67a1-0695-4ca0-8f57-63d49d3d350b" />
 
 
 ## Architecture
