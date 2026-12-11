@@ -19,12 +19,13 @@ Designed to turn noisy analog 3.5 mm microphones (AC mains hum, preamp hiss, roo
 1. **Subsonic HPF (4th-order Butterworth, 82 Hz)** + **Harmonic De-Hum Notch Bank** (50/60 Hz + harmonics + calibrated tonal peaks)
 2. **Input Pre-Gain** (brings quiet analog preamps into the neural model's optimal range)
 3. **Neural Noise Suppression & Dereverb**:
-   - **DeepFilterNet3 Low-Latency** (`tract` pure-Rust inference, embedded model, 48 kHz native, suppresses both broadband hiss and room reverb)
+   - **DeepFilterNet3** (`tract` pure-Rust inference, embedded full 48 kHz model, suppresses broadband hiss and room reverb cleanly)
    - **RNNoise** (`nnnoiseless` pure-Rust ultra-light mode)
-4. **Soft-Knee Downward Expander / Gate** (smooth hold and release, eliminates residual floor without chopping syllables)
-5. **4-Band Voice Sculpting EQ** (Warmth 140 Hz, De-Box 400 Hz, Presence 3.2 kHz, Air Shelf 8.5 kHz)
-6. **Split-Band De-Esser** (5.5–9 kHz dynamic sibilance control)
-7. **Soft-Knee Broadcast Compressor** + **3 ms Lookahead True-Peak Limiter (-1.2 dBFS)**
+4. **Soft-Knee Downward Expander / Gate** (optional; disabled by default with DeepFilterNet3 to avoid double-gating)
+5. **Studio Harmonic Exciter & Tube Warmth** (synthesizes clean 3.3–12 kHz upper harmonics from intact vocal mids + 85–200 Hz proximity body to recover highs lost by budget analog capsules)
+6. **5-Band Voice Sculpting EQ** (Warmth 135 Hz, De-Box 420 Hz + auto Anti-Nasal 880 Hz, Presence 2.9 kHz, Air Shelf 7.5 kHz)
+7. **Split-Band De-Esser** (5.5–9 kHz dynamic sibilance control)
+8. **Soft-Knee Broadcast Compressor** + **3 ms Lookahead True-Peak Limiter (-1.2 dBFS)**
 
 ## Quick Setup
 

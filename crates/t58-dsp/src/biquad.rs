@@ -50,6 +50,19 @@ impl Biquad {
         self.a2 = (1.0 - alpha) / a0;
     }
 
+    pub fn set_lowpass(&mut self, sr: f64, freq_hz: f64, q: f64) {
+        let f = freq_hz.clamp(20.0, sr * 0.45);
+        let w0 = 2.0 * PI * f / sr;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q.max(0.1));
+        let a0 = 1.0 + alpha;
+        self.b0 = ((1.0 - cos_w0) * 0.5) / a0;
+        self.b1 = (1.0 - cos_w0) / a0;
+        self.b2 = ((1.0 - cos_w0) * 0.5) / a0;
+        self.a1 = (-2.0 * cos_w0) / a0;
+        self.a2 = (1.0 - alpha) / a0;
+    }
+
     pub fn set_notch(&mut self, sr: f64, freq_hz: f64, q: f64) {
         let f = freq_hz.clamp(20.0, sr * 0.45);
         let w0 = 2.0 * PI * f / sr;
@@ -184,15 +197,17 @@ impl ButterworthHpf4 {
     }
 }
 
-/// 4-band studio voice sculpting EQ:
-/// - Band 1: Chest warmth (peaking ~140 Hz)
-/// - Band 2: De-box / room mud cut (peaking ~400 Hz)
-/// - Band 3: Vocal presence / clarity (peaking ~3200 Hz)
-/// - Band 4: Air / crispness (high shelf ~8500 Hz)
+/// 5-band studio voice sculpting EQ calibrated for budget electret capsules:
+/// - Band 1: Chest warmth (peaking ~135 Hz)
+/// - Band 2: De-box / hollow room mud cut (peaking ~420 Hz)
+/// - Band 3: Anti-nasal / tin-can cut (peaking ~880 Hz, tracks de-box)
+/// - Band 4: Vocal presence / intelligibility (peaking ~2900 Hz)
+/// - Band 5: Air / crispness (high shelf ~7500 Hz)
 #[derive(Debug, Clone)]
 pub struct VoiceEq {
     warmth: Biquad,
     debox: Biquad,
+    denasal: Biquad,
     presence: Biquad,
     air: Biquad,
 }
@@ -202,6 +217,7 @@ impl VoiceEq {
         let mut eq = Self {
             warmth: Biquad::bypass(),
             debox: Biquad::bypass(),
+            denasal: Biquad::bypass(),
             presence: Biquad::bypass(),
             air: Biquad::bypass(),
         };
@@ -210,15 +226,19 @@ impl VoiceEq {
     }
 
     pub fn configure(&mut self, sr: f64, warmth_db: f32, debox_db: f32, presence_db: f32, air_db: f32) {
-        self.warmth.set_peaking(sr, 140.0, 1.0, warmth_db as f64);
-        self.debox.set_peaking(sr, 400.0, 1.15, debox_db as f64);
-        self.presence.set_peaking(sr, 3200.0, 0.9, presence_db as f64);
-        self.air.set_high_shelf(sr, 8500.0, 0.7, air_db as f64);
+        self.warmth.set_peaking(sr, 135.0, 0.95, warmth_db as f64);
+        self.debox.set_peaking(sr, 420.0, 1.05, debox_db as f64);
+        // Subtle secondary nasal cut (45% of de-box cut) eliminates "plastic cup" honk
+        let nasal_cut = if debox_db < 0.0 { debox_db * 0.45 } else { 0.0 };
+        self.denasal.set_peaking(sr, 880.0, 1.35, nasal_cut as f64);
+        self.presence.set_peaking(sr, 2900.0, 0.82, presence_db as f64);
+        self.air.set_high_shelf(sr, 7500.0, 0.65, air_db as f64);
     }
 
     pub fn reset(&mut self) {
         self.warmth.reset();
         self.debox.reset();
+        self.denasal.reset();
         self.presence.reset();
         self.air.reset();
     }
@@ -227,6 +247,7 @@ impl VoiceEq {
     pub fn process_block(&mut self, buf: &mut [f32]) {
         self.warmth.process_block(buf);
         self.debox.process_block(buf);
+        self.denasal.process_block(buf);
         self.presence.process_block(buf);
         self.air.process_block(buf);
     }

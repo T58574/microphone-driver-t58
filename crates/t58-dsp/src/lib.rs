@@ -4,6 +4,7 @@ pub mod config;
 pub mod dehum;
 pub mod denoiser;
 pub mod dynamics;
+pub mod exciter;
 pub mod meters;
 
 use anyhow::Result;
@@ -13,6 +14,7 @@ use config::{db_to_lin, lin_to_db, DspConfig, FRAME_SIZE, SAMPLE_RATE};
 use dehum::DeHumBank;
 use denoiser::NeuralDenoiser;
 use dynamics::{BroadcastCompressor, DeEsser, LookaheadLimiter, SoftExpander};
+use exciter::HarmonicExciter;
 use meters::AtomicMeters;
 use std::sync::Arc;
 use std::time::Instant;
@@ -26,6 +28,7 @@ pub struct MicProcessor {
     dehum: DeHumBank,
     denoiser: NeuralDenoiser,
     expander: SoftExpander,
+    exciter: HarmonicExciter,
     eq: VoiceEq,
     deesser: DeEsser,
     compressor: BroadcastCompressor,
@@ -54,6 +57,7 @@ impl MicProcessor {
             cfg.df_post_filter_beta,
         )?;
         let expander = SoftExpander::new(sr_f, cfg.expander_threshold_db, cfg.expander_ratio);
+        let exciter = HarmonicExciter::new(sr, cfg.exciter_air, cfg.exciter_warmth);
         let eq = VoiceEq::new(
             sr,
             cfg.eq_warmth_db,
@@ -77,6 +81,7 @@ impl MicProcessor {
             dehum,
             denoiser,
             expander,
+            exciter,
             eq,
             deesser,
             compressor,
@@ -107,6 +112,7 @@ impl MicProcessor {
             .set_df_params(cfg.df_atten_lim_db, cfg.df_post_filter_beta);
         self.expander
             .configure(cfg.expander_threshold_db, cfg.expander_ratio);
+        self.exciter.configure(cfg.exciter_air, cfg.exciter_warmth);
         self.eq.configure(
             sr,
             cfg.eq_warmth_db,
@@ -135,6 +141,7 @@ impl MicProcessor {
         self.dehum.reset();
         self.denoiser.reset();
         self.expander.reset();
+        self.exciter.reset();
         self.eq.reset();
         self.deesser.reset();
         self.compressor.reset();
@@ -191,7 +198,7 @@ impl MicProcessor {
                 }
             }
 
-            // 3. Neural Denoiser + Dereverb (DeepFilterNet3 LL or RNNoise)
+            // 3. Neural Denoiser + Dereverb (Full DeepFilterNet3 or RNNoise)
             lsnr_db = self.denoiser.process_frame(frame);
 
             // 4. Soft Noise Expander (polishes silence floors cleanly)
@@ -199,7 +206,12 @@ impl MicProcessor {
                 self.expander.process_block(frame);
             }
 
-            // 5. Studio Voice Sculpting EQ
+            // 4.5. Studio Harmonic Exciter (synthesizes clean highs & chest warmth on clean voice)
+            if self.cfg.exciter_enabled {
+                self.exciter.process_block(frame);
+            }
+
+            // 5. Studio 5-Band Voice Sculpting EQ
             if self.cfg.eq_enabled {
                 self.eq.process_block(frame);
             }
