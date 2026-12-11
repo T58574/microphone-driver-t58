@@ -7,9 +7,9 @@ Designed to turn noisy analog 3.5 mm microphones (AC mains hum, preamp hiss, roo
 ## Architecture
 
 - **Event-driven WASAPI I/O** (`48 kHz`, 10 ms frames) connected via lock-free SPSC ring buffers (`rtrb`) to a dedicated **DSP worker thread**.
-- **Hybrid CPU E-Core Offloading**: Automatically detects efficiency cores via `GetSystemCpuSetInformation` (`SetThreadSelectedCpuSets`) and registers with Windows MMCSS (`Pro Audio`), keeping gaming P-cores untouched.
-- **Zero-Idle-UI Footprint**: The background daemon runs in the Windows system tray with no GPU context. The native studio control panel (`--ui`) runs as an ephemeral process over loopback IPC and releases 100% of its UI/GPU memory when closed.
-- **Virtual Microphone Output**: Routes enhanced audio into a WHQL-signed virtual audio cable (such as VB-Audio Virtual Cable), so every application works without enabling Windows test-signing or breaking anti-cheats.
+- **Hybrid CPU E-Core Offloading**: Automatically detects efficiency cores via `GetSystemCpuSetInformation` (`SetThreadSelectedCpuSets`) and registers with Windows MMCSS (`Pro Audio`), keeping gaming P-cores untouched. Falls back cleanly on non-hybrid CPUs.
+- **Zero-Idle-UI Footprint**: The background daemon runs in the Windows system tray with no GPU context. The native studio control panel (`--ui`) runs as an ephemeral process over loopback IPC (`127.0.0.1:47580`, overridable via `T58_IPC_ADDR`) and releases 100% of its UI/GPU memory when closed.
+- **Virtual Microphone Output**: Routes enhanced audio into a WHQL-signed virtual audio cable (such as [VB-Audio Virtual Cable](https://vb-audio.com/Cable/)), so every application works without enabling Windows test-signing or breaking anti-cheats.
 
 ## DSP Pipeline (48 kHz, 10 ms frames, zero-alloc audio loop)
 
@@ -23,7 +23,14 @@ Designed to turn noisy analog 3.5 mm microphones (AC mains hum, preamp hiss, roo
 6. **Split-Band De-Esser** (5.5–9 kHz dynamic sibilance control)
 7. **Soft-Knee Broadcast Compressor** + **3 ms Lookahead True-Peak Limiter (-1.2 dBFS)**
 
-## Usage
+## Quick Setup
+
+1. Install [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) (official WHQL-signed driver). Make sure your regular headphones or speakers remain your default Windows playback device.
+2. Launch `t58-mic.exe` (it starts in the system tray, auto-detects your physical microphone and VB-Cable Input, and begins processing immediately).
+3. Select **CABLE Output (VB-Audio Virtual Cable)** as your microphone in Discord, OBS, or Windows Sound Settings. In Discord, disable built-in Krisp / noise suppression to avoid double-processing.
+4. Click the tray icon to open the Studio Control Panel and run **Auto-Calibrate Silence (2.5s)** so mains frequency (50/60 Hz), tonal peaks, and pre-gain match your mic. For louder USB condenser mics, lower **Mic Pre-Gain** (or switch to the `Clean` preset).
+
+## CLI Usage
 
 ```powershell
 # Run background E-core audio daemon with system tray icon
@@ -37,11 +44,12 @@ t58-mic.exe --devices
 
 # Run offline A/B processing on a 48 kHz WAV recording
 t58-mic.exe --process-wav input.wav output.wav studio-warm
+
+# Stop a running daemon cleanly
+t58-mic.exe --shutdown
 ```
 
 Presets: `studio-warm` (default), `clean`, `radio`, `ultra-light`.
-
-Select **CABLE Output (VB-Audio Virtual Cable)** as your microphone in Discord, OBS, or browser settings.
 
 ## Building
 
@@ -54,4 +62,4 @@ cargo build --release
 
 ## License
 
-MIT
+[MIT](LICENSE)

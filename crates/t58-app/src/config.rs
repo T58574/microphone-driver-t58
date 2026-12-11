@@ -4,7 +4,11 @@ use std::fs;
 use std::path::PathBuf;
 use t58_dsp::config::DspConfig;
 
-pub const IPC_ADDR: &str = "127.0.0.1:47580";
+pub const DEFAULT_IPC_ADDR: &str = "127.0.0.1:47580";
+
+pub fn ipc_addr() -> String {
+    std::env::var("T58_IPC_ADDR").unwrap_or_else(|_| DEFAULT_IPC_ADDR.to_string())
+}
 const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0";
 const RUN_VALUE_NAME: &str = "T58MicDSP\0";
 

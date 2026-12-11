@@ -1,5 +1,5 @@
 use crate::audio::{AudioDeviceInfo, EngineStatus};
-use crate::config::{AppConfig, IPC_ADDR};
+use crate::config::{ipc_addr, AppConfig};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
@@ -46,7 +46,7 @@ pub fn spawn_ipc_server<F>(handler: F) -> Result<()>
 where
     F: Fn(IpcRequest) -> IpcResponse + Send + Sync + 'static,
 {
-    let listener = TcpListener::bind(IPC_ADDR)?;
+    let listener = TcpListener::bind(ipc_addr())?;
     let handler = Arc::new(handler);
 
     std::thread::Builder::new()
@@ -101,7 +101,7 @@ pub struct IpcClient {
 impl IpcClient {
     pub fn connect() -> Result<Self> {
         let stream = TcpStream::connect_timeout(
-            &IPC_ADDR.parse()?,
+            &ipc_addr().parse()?,
             Duration::from_millis(600),
         )?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
