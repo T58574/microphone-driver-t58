@@ -145,6 +145,8 @@ enum DspCommand {
 
 pub struct AudioEngine {
     stop_flag: Arc<AtomicBool>,
+    monitor_flag: Arc<AtomicBool>,
+    dsp_thread: Mutex<Option<thread::Thread>>,
     cmd_tx: Mutex<Option<std::sync::mpsc::Sender<DspCommand>>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
     pub meters: Arc<AtomicMeters>,
@@ -157,6 +159,8 @@ impl AudioEngine {
     pub fn new() -> Self {
         Self {
             stop_flag: Arc::new(AtomicBool::new(false)),
+            monitor_flag: Arc::new(AtomicBool::new(false)),
+            dsp_thread: Mutex::new(None),
             cmd_tx: Mutex::new(None),
             threads: Mutex::new(Vec::new()),
             meters: Arc::new(AtomicMeters::new()),
@@ -173,26 +177,38 @@ impl AudioEngine {
         *self.on_calibration.lock() = Some(Box::new(cb));
     }
 
+    fn wake_dsp(&self) {
+        if let Some(t) = self.dsp_thread.lock().as_ref() {
+            t.unpark();
+        }
+    }
+
     pub fn update_dsp(&self, cfg: DspConfig) {
         if let Some(tx) = self.cmd_tx.lock().as_ref() {
             let _ = tx.send(DspCommand::UpdateConfig(cfg));
+            self.wake_dsp();
         }
     }
 
     pub fn set_monitor_enabled(&self, enabled: bool) {
+        self.monitor_flag.store(enabled, Ordering::Relaxed);
         if let Some(tx) = self.cmd_tx.lock().as_ref() {
             let _ = tx.send(DspCommand::SetMonitor(enabled));
+            self.wake_dsp();
         }
     }
 
     pub fn start_calibration(&self) {
         if let Some(tx) = self.cmd_tx.lock().as_ref() {
             let _ = tx.send(DspCommand::StartCalibration);
+            self.wake_dsp();
         }
     }
 
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::SeqCst);
+        self.wake_dsp();
+        *self.dsp_thread.lock() = None;
         *self.cmd_tx.lock() = None;
         let mut handles = self.threads.lock();
         for h in handles.drain(..) {
@@ -227,8 +243,10 @@ impl AudioEngine {
             st.last_error = None;
         }
 
-        // Lock-free SPSC ring buffers (16 frames = 160 ms capacity, keeping latency < 20 ms)
-        let cap_samples = FRAME_SIZE * 16;
+        self.monitor_flag.store(cfg.monitor_enabled, Ordering::Relaxed);
+
+        // Lock-free SPSC ring buffers (24 frames = 240 ms capacity)
+        let cap_samples = FRAME_SIZE * 24;
         let (cap_prod, cap_cons) = RingBuffer::<f32>::new(cap_samples);
         let (ren_prod, ren_cons) = RingBuffer::<f32>::new(cap_samples);
         let (mon_prod, mon_cons) = RingBuffer::<f32>::new(cap_samples);
@@ -238,25 +256,8 @@ impl AudioEngine {
 
         let mut handles = Vec::new();
 
-        // 1. Capture thread (WASAPI event-driven)
-        {
-            let stop = Arc::clone(&self.stop_flag);
-            let meters = Arc::clone(&self.meters);
-            let status = Arc::clone(&self.status);
-            handles.push(
-                thread::Builder::new()
-                    .name("t58-capture".into())
-                    .spawn(move || {
-                        elevate_io_thread();
-                        if let Err(e) = run_capture_loop(&in_id, cap_prod, stop, meters) {
-                            status.lock().last_error = Some(format!("Capture error: {e}"));
-                        }
-                    })?,
-            );
-        }
-
-        // 2. DSP worker thread (pinned to hybrid CPU E-cores!)
-        {
+        // 1. Spawn DSP worker thread FIRST (pinned to hybrid CPU E-cores) so Capture can unpark it directly
+        let dsp_thread_handle = {
             let stop = Arc::clone(&self.stop_flag);
             let meters = Arc::clone(&self.meters);
             let status = Arc::clone(&self.status);
@@ -266,36 +267,57 @@ impl AudioEngine {
             let pin_e = cfg.pin_e_cores;
             let mon_enabled = cfg.monitor_enabled;
 
+            let handle = thread::Builder::new()
+                .name("t58-dsp-ecore".into())
+                .spawn(move || {
+                    let aff: AffinityReport = configure_dsp_thread(pin_e);
+                    {
+                        let mut st = status.lock();
+                        st.pinned_e_cores = aff.pinned_to_e_cores;
+                        st.e_core_count = aff.core_count;
+                        st.mmcss_active = aff.mmcss_registered;
+                    }
+                    if let Err(e) = run_dsp_loop(
+                        dsp_cfg,
+                        mon_enabled,
+                        cap_cons,
+                        ren_prod,
+                        mon_prod,
+                        cmd_rx,
+                        stop,
+                        meters,
+                        last_cal,
+                        on_cal,
+                    ) {
+                        status.lock().last_error = Some(format!("DSP error: {e}"));
+                    }
+                })?;
+            let th = handle.thread().clone();
+            handles.push(handle);
+            th
+        };
+        *self.dsp_thread.lock() = Some(dsp_thread_handle.clone());
+
+        // 2. Capture thread (WASAPI event-driven; wakes DSP thread via instant unpark)
+        {
+            let stop = Arc::clone(&self.stop_flag);
+            let meters = Arc::clone(&self.meters);
+            let status = Arc::clone(&self.status);
             handles.push(
                 thread::Builder::new()
-                    .name("t58-dsp-ecore".into())
+                    .name("t58-capture".into())
                     .spawn(move || {
-                        let aff: AffinityReport = configure_dsp_thread(pin_e);
+                        elevate_io_thread();
+                        if let Err(e) =
+                            run_capture_loop(&in_id, cap_prod, dsp_thread_handle, stop, meters)
                         {
-                            let mut st = status.lock();
-                            st.pinned_e_cores = aff.pinned_to_e_cores;
-                            st.e_core_count = aff.core_count;
-                            st.mmcss_active = aff.mmcss_registered;
-                        }
-                        if let Err(e) = run_dsp_loop(
-                            dsp_cfg,
-                            mon_enabled,
-                            cap_cons,
-                            ren_prod,
-                            mon_prod,
-                            cmd_rx,
-                            stop,
-                            meters,
-                            last_cal,
-                            on_cal,
-                        ) {
-                            status.lock().last_error = Some(format!("DSP error: {e}"));
+                            status.lock().last_error = Some(format!("Capture error: {e}"));
                         }
                     })?,
             );
         }
 
-        // 3. Render thread -> VB-Cable Input (WASAPI event-driven)
+        // 3. Render thread -> VB-Cable Input (WASAPI event-driven with 20ms jitter cushion)
         {
             let stop = Arc::clone(&self.stop_flag);
             let meters = Arc::clone(&self.meters);
@@ -305,22 +327,25 @@ impl AudioEngine {
                     .name("t58-render".into())
                     .spawn(move || {
                         elevate_io_thread();
-                        if let Err(e) = run_render_loop(&out_id, ren_cons, stop, Some(meters)) {
+                        if let Err(e) =
+                            run_render_loop(&out_id, ren_cons, stop, None, Some(meters))
+                        {
                             status.lock().last_error = Some(format!("Render error: {e}"));
                         }
                     })?,
             );
         }
 
-        // 4. Optional Monitor render thread -> Headphones/Speakers
+        // 4. Optional Monitor render thread -> Headphones/Speakers (flushes when disabled)
         if let Some(mid) = mon_id {
             let stop = Arc::clone(&self.stop_flag);
+            let mon_flag = Arc::clone(&self.monitor_flag);
             handles.push(
                 thread::Builder::new()
                     .name("t58-monitor".into())
                     .spawn(move || {
                         elevate_io_thread();
-                        let _ = run_render_loop(&mid, mon_cons, stop, None);
+                        let _ = run_render_loop(&mid, mon_cons, stop, Some(mon_flag), None);
                     })?,
             );
         }
@@ -339,6 +364,7 @@ impl Drop for AudioEngine {
 fn run_capture_loop(
     device_id: &str,
     mut prod: Producer<f32>,
+    dsp_thread: thread::Thread,
     stop: Arc<AtomicBool>,
     meters: Arc<AtomicMeters>,
 ) -> Result<()> {
@@ -422,6 +448,8 @@ fn run_capture_loop(
                         unsafe {
                             chunk.commit_all();
                         }
+                        // Immediately wake DSP thread (<50 us latency, no 15.6 ms Windows sleep jitter)
+                        dsp_thread.unpark();
                     }
                 }
             }
@@ -464,9 +492,9 @@ fn run_dsp_loop(
             }
         }
 
-        // Prevent latency buildup if capture runs ahead (> 4 frames = 40 ms)
+        // Prevent latency buildup if capture runs far ahead (> 8 frames = 80 ms)
         let queued = cap_cons.slots();
-        if queued > FRAME_SIZE * 4 {
+        if queued > FRAME_SIZE * 8 {
             let drop_n = queued - FRAME_SIZE * 2;
             if let Ok(chunk) = cap_cons.read_chunk(drop_n) {
                 chunk.commit_all();
@@ -474,59 +502,62 @@ fn run_dsp_loop(
         }
 
         if cap_cons.slots() < FRAME_SIZE {
-            thread::sleep(Duration::from_millis(1));
+            // Event-driven park: woken instantaneously by Capture's unpark()
+            thread::park_timeout(Duration::from_millis(20));
             continue;
         }
 
-        if let Ok(chunk) = cap_cons.read_chunk(FRAME_SIZE) {
-            let (s1, s2) = chunk.as_slices();
-            let n1 = s1.len();
-            frame[..n1].copy_from_slice(s1);
-            if !s2.is_empty() {
-                frame[n1..].copy_from_slice(s2);
-            }
-            chunk.commit_all();
-        }
-
-        if let Some(cal_res) = processor.process_frame(&mut frame) {
-            *last_cal.lock() = Some(cal_res.clone());
-            if let Some(cb) = on_cal.lock().as_ref() {
-                cb(cal_res);
-            }
-        }
-
-        // Push to virtual mic render queue
-        if ren_prod.slots() >= FRAME_SIZE {
-            if let Ok(mut chunk) = ren_prod.write_chunk_uninit(FRAME_SIZE) {
-                let (d1, d2) = chunk.as_mut_slices();
-                let n1 = d1.len();
-                for (dst, &src) in d1.iter_mut().zip(&frame[..n1]) {
-                    dst.write(src);
+        while cap_cons.slots() >= FRAME_SIZE && !stop.load(Ordering::Relaxed) {
+            if let Ok(chunk) = cap_cons.read_chunk(FRAME_SIZE) {
+                let (s1, s2) = chunk.as_slices();
+                let n1 = s1.len();
+                frame[..n1].copy_from_slice(s1);
+                if !s2.is_empty() {
+                    frame[n1..].copy_from_slice(s2);
                 }
-                for (dst, &src) in d2.iter_mut().zip(&frame[n1..]) {
-                    dst.write(src);
-                }
-                unsafe {
-                    chunk.commit_all();
+                chunk.commit_all();
+            }
+
+            if let Some(cal_res) = processor.process_frame(&mut frame) {
+                *last_cal.lock() = Some(cal_res.clone());
+                if let Some(cb) = on_cal.lock().as_ref() {
+                    cb(cal_res);
                 }
             }
-        } else {
-            meters.inc_overrun();
-        }
 
-        // Push to monitor queue if enabled (else push silence only when needed)
-        if monitor_enabled && mon_prod.slots() >= FRAME_SIZE {
-            if let Ok(mut chunk) = mon_prod.write_chunk_uninit(FRAME_SIZE) {
-                let (d1, d2) = chunk.as_mut_slices();
-                let n1 = d1.len();
-                for (dst, &src) in d1.iter_mut().zip(&frame[..n1]) {
-                    dst.write(src);
+            // Push to virtual mic render queue
+            if ren_prod.slots() >= FRAME_SIZE {
+                if let Ok(mut chunk) = ren_prod.write_chunk_uninit(FRAME_SIZE) {
+                    let (d1, d2) = chunk.as_mut_slices();
+                    let n1 = d1.len();
+                    for (dst, &src) in d1.iter_mut().zip(&frame[..n1]) {
+                        dst.write(src);
+                    }
+                    for (dst, &src) in d2.iter_mut().zip(&frame[n1..]) {
+                        dst.write(src);
+                    }
+                    unsafe {
+                        chunk.commit_all();
+                    }
                 }
-                for (dst, &src) in d2.iter_mut().zip(&frame[n1..]) {
-                    dst.write(src);
-                }
-                unsafe {
-                    chunk.commit_all();
+            } else {
+                meters.inc_overrun();
+            }
+
+            // Push to monitor queue only when monitor is actively enabled
+            if monitor_enabled && mon_prod.slots() >= FRAME_SIZE {
+                if let Ok(mut chunk) = mon_prod.write_chunk_uninit(FRAME_SIZE) {
+                    let (d1, d2) = chunk.as_mut_slices();
+                    let n1 = d1.len();
+                    for (dst, &src) in d1.iter_mut().zip(&frame[..n1]) {
+                        dst.write(src);
+                    }
+                    for (dst, &src) in d2.iter_mut().zip(&frame[n1..]) {
+                        dst.write(src);
+                    }
+                    unsafe {
+                        chunk.commit_all();
+                    }
                 }
             }
         }
@@ -539,6 +570,7 @@ fn run_render_loop(
     device_id: &str,
     mut cons: Consumer<f32>,
     stop: Arc<AtomicBool>,
+    gate_flag: Option<Arc<AtomicBool>>,
     meters: Option<Arc<AtomicMeters>>,
 ) -> Result<()> {
     let _ = initialize_mta();
@@ -551,9 +583,10 @@ fn run_render_loop(
     let blockalign = format.get_blockalign() as usize; // 8 bytes per stereo f32 frame
     let (def_time, _min_time) = audio_client.get_device_period()?;
 
+    // 3x device period (~30 ms) shared buffer absorbs OS scheduling jitter cleanly
     let mode = StreamMode::EventsShared {
         autoconvert: true,
-        buffer_duration_hns: def_time,
+        buffer_duration_hns: def_time * 3,
     };
     audio_client.initialize_client(&format, Direction::Render, mode, None)?;
     let h_event = audio_client.set_get_eventhandle()?;
@@ -565,6 +598,9 @@ fn run_render_loop(
     render_client.write_to_device(&out_bytes, None)?;
     audio_client.start_stream()?;
 
+    // Wait for 2 frames (20 ms) of DSP output to build a jitter cushion before draining
+    let mut primed = false;
+
     while !stop.load(Ordering::Relaxed) {
         if h_event.wait_for_event(50).is_err() {
             continue;
@@ -575,22 +611,47 @@ fn run_render_loop(
             continue;
         }
 
-        // Prevent drift buildup (> 4 frames queued)
-        let queued = cons.slots();
-        if queued > FRAME_SIZE * 5 {
-            let drop_n = queued - FRAME_SIZE * 2;
-            if let Ok(chunk) = cons.read_chunk(drop_n) {
-                chunk.commit_all();
-            }
-        }
-
         let needed_bytes = frames_to_write * blockalign;
         if out_bytes.len() < needed_bytes {
             out_bytes.resize(needed_bytes, 0);
         }
         let slice = &mut out_bytes[..needed_bytes];
 
+        // If this is the optional monitor stream and monitor is OFF, drain stale queue & output silence
+        if let Some(ref flag) = gate_flag {
+            if !flag.load(Ordering::Relaxed) {
+                let stale = cons.slots();
+                if stale > 0 {
+                    if let Ok(chunk) = cons.read_chunk(stale) {
+                        chunk.commit_all();
+                    }
+                }
+                primed = false;
+                slice.fill(0);
+                render_client.write_to_device(slice, None)?;
+                continue;
+            }
+        }
+
+        // Prevent long-term clock drift (> 80 ms queued -> trim down to 30 ms)
+        let queued = cons.slots();
+        if queued > FRAME_SIZE * 8 {
+            let drop_n = queued - FRAME_SIZE * 3;
+            if let Ok(chunk) = cons.read_chunk(drop_n) {
+                chunk.commit_all();
+            }
+        }
+
         let avail = cons.slots();
+        if !primed {
+            if avail < FRAME_SIZE * 2 {
+                slice.fill(0);
+                render_client.write_to_device(slice, None)?;
+                continue;
+            }
+            primed = true;
+        }
+
         let take = avail.min(frames_to_write);
 
         if take > 0 {
@@ -610,12 +671,13 @@ fn run_render_loop(
 
         if take < frames_to_write {
             if let Some(ref m) = meters {
-                // Only count underruns after initial stream warmup
-                if avail > 0 {
-                    m.inc_underrun();
-                }
+                m.inc_underrun();
             }
             slice[take * 8..].fill(0);
+            // Re-prime 20 ms jitter cushion after a genuine underrun
+            if avail == 0 {
+                primed = false;
+            }
         }
 
         render_client.write_to_device(slice, None)?;

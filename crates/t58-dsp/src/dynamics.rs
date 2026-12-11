@@ -24,13 +24,13 @@ impl SoftExpander {
             ratio,
             attack_coeff: 0.0,
             release_coeff: 0.0,
-            hold_samples: (sr * 0.065) as usize, // 65 ms hold
+            hold_samples: (sr * 0.180) as usize, // 180 ms hold prevents choppy inter-syllable gating
             hold_counter: 0,
             env: 0.0,
             gain_smooth: 1.0,
         };
-        s.attack_coeff = (-1.0 / (0.004 * sr)).exp(); // 4 ms fast open
-        s.release_coeff = (-1.0 / (0.140 * sr)).exp(); // 140 ms smooth close
+        s.attack_coeff = (-1.0 / (0.001 * sr)).exp(); // 1 ms ultra-fast open
+        s.release_coeff = (-1.0 / (0.220 * sr)).exp(); // 220 ms smooth close
         s.configure(threshold_db, ratio);
         s
     }
@@ -38,7 +38,7 @@ impl SoftExpander {
     pub fn configure(&mut self, threshold_db: f32, ratio: f32) {
         self.threshold_db = threshold_db.clamp(-80.0, -10.0);
         self.ratio = ratio.clamp(1.0, 10.0);
-        self.hold_samples = (self.sr * 0.065) as usize;
+        self.hold_samples = (self.sr * 0.180) as usize;
     }
 
     pub fn reset(&mut self) {

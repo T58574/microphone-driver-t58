@@ -164,8 +164,8 @@ impl SilenceCalibrator {
             8.0
         };
 
-        // After DeepFilterNet removes ~25-35 dB of noise, expander sits comfortably at -46..-42 dB
-        let recommended_expander_db = -46.0;
+        // Keep expander gentle so it never chops soft speech onsets if enabled
+        let recommended_expander_db = -54.0;
 
         CalibrationResult {
             noise_floor_db,

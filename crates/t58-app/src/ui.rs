@@ -17,10 +17,88 @@ const CORAL: Color32 = Color32::from_rgb(229, 83, 83);
 const TEXT_MAIN: Color32 = Color32::from_rgb(233, 236, 239);
 const TEXT_MUTED: Color32 = Color32::from_rgb(139, 149, 165);
 
+pub const UI_WINDOW_TITLE: &str = "T58 Mic DSP — Studio Control Panel";
+
+/// If the Control Panel window is already open, bring it to foreground and return true.
+#[cfg(windows)]
+pub fn focus_existing_ui_window() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+    let title: Vec<u16> = format!("{UI_WINDOW_TITLE}\0").encode_utf16().collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        if !hwnd.is_null() {
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+pub fn focus_existing_ui_window() -> bool {
+    false
+}
+
+#[cfg(windows)]
+struct UiSingleInstanceGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for UiSingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn acquire_ui_mutex() -> Option<UiSingleInstanceGuard> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *const std::ffi::c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> HANDLE;
+    }
+    let name: Vec<u16> = "Local\\T58MicDSP_UI_SingleInstance\0".encode_utf16().collect();
+    unsafe {
+        let handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
+        if handle.is_null() {
+            return None;
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(handle);
+            return None;
+        }
+        Some(UiSingleInstanceGuard(handle))
+    }
+}
+
 pub fn run_control_panel() -> Result<()> {
+    // Enforce strict single-instance UI window: focus existing window if already open
+    #[cfg(windows)]
+    let _guard = match acquire_ui_mutex() {
+        Some(g) => g,
+        None => {
+            focus_existing_ui_window();
+            return Ok(());
+        }
+    };
+
+    if focus_existing_ui_window() {
+        return Ok(());
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("T58 Mic DSP — Studio Control Panel")
+            .with_title(UI_WINDOW_TITLE)
             .with_inner_size([790.0, 595.0])
             .with_min_inner_size([720.0, 540.0]),
         ..Default::default()
@@ -340,7 +418,10 @@ impl eframe::App for ControlPanelApp {
 
                         ui.add_space(12.0);
                         if ui
-                            .checkbox(&mut self.config.monitor_enabled, "Listen (Monitor)")
+                            .checkbox(
+                                &mut self.config.monitor_enabled,
+                                "Listen (off while recording)",
+                            )
                             .changed()
                         {
                             self.push_config();

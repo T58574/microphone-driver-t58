@@ -64,6 +64,9 @@ pub fn build_mic_icon(active: bool) -> Icon {
 }
 
 pub fn spawn_ui_window() {
+    if crate::ui::focus_existing_ui_window() {
+        return;
+    }
     if let Ok(exe) = std::env::current_exe() {
         let _ = Command::new(exe).arg("--ui").spawn();
     }
